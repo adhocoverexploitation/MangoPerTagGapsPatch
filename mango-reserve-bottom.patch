@@ -1,0 +1,190 @@
+diff --git a/docs/window-management/rules.md b/docs/window-management/rules.md
+index 6928457..5dd14fe 100644
+--- a/docs/window-management/rules.md
++++ b/docs/window-management/rules.md
+@@ -196,6 +196,7 @@ tag_rule=id:*,Parameter:Values
+ | `no_render_border` | integer | `0` / `1` | Disable render border |
+ | `open_as_floating` | integer | `0` / `1` | New open window will be floating|
+ | `no_hide` | integer | `0` / `1` | Not hide even if the tag is empty |
++| `reserve_bottom` | integer | 0-2000 | Pixels to keep free below windows on this tag |
+ | `master_count` | integer | 0, 99 | Number of master windows |
+ | `master_factor` | float | 0.1–0.9 | Master area factor |
+ | `scroller_default_proportion` | float | 0.1-1.0 | Set scroller  default proportion. |
+diff --git a/include/mango/config/parse.h b/include/mango/config/parse.h
+index a94b79a..ca9927d 100644
+--- a/include/mango/config/parse.h
++++ b/include/mango/config/parse.h
+@@ -255,6 +255,7 @@ typedef struct {
+ 	int32_t no_render_border;
+ 	int32_t open_as_floating;
+ 	int32_t no_hide;
++	int32_t reserve_bottom; // px kept free under tiled windows, -1 = unset
+ } ConfigTagRule;
+ 
+ typedef struct {
+diff --git a/include/mango/manage/monitor.h b/include/mango/manage/monitor.h
+index 0267962..8b754b6 100644
+--- a/include/mango/manage/monitor.h
++++ b/include/mango/manage/monitor.h
+@@ -44,6 +44,7 @@ struct Monitor {
+ 	struct wl_event_source *skip_frame_timeout;
+ 	struct wlr_box m;		  /* monitor area, layout-relative */
+ 	struct wlr_box w;		  /* window area, layout-relative */
++	struct wlr_box layer_w;	  /* window area before the per-tag reserve */
+ 	struct wl_list layers[4]; /* LayerSurface::link */
+ 	uint32_t seltags;
+ 	uint32_t tagset[2];
+@@ -109,6 +110,7 @@ struct Pertag {
+ 	int32_t nmasters[PERTAG_SLOTS];
+ 	float mfacts[PERTAG_SLOTS];
+ 	int32_t no_hide[PERTAG_SLOTS];
++	int32_t reserve_bottom[PERTAG_SLOTS];
+ 	int32_t no_render_border[PERTAG_SLOTS];
+ 	int32_t open_as_floating[PERTAG_SLOTS];
+ 	float scroller_default_proportion[PERTAG_SLOTS];
+diff --git a/src/animation/layer.c b/src/animation/layer.c
+index e699c86..48895af 100644
+--- a/src/animation/layer.c
++++ b/src/animation/layer.c
+@@ -69,7 +69,7 @@ static struct wlr_box layer_bound_area(LayerSurface *l) {
+ 	if (state->exclusive_zone < 0)
+ 		return l->mon->m;
+ 	if (state->exclusive_zone == 0)
+-		return l->mon->w;
++		return l->mon->layer_w;
+ 
+ 	struct wlr_box box = l->mon->m;
+ 	bool reached = false;
+diff --git a/src/config/option_defs.c b/src/config/option_defs.c
+index 41bde5d..bbdbf98 100644
+--- a/src/config/option_defs.c
++++ b/src/config/option_defs.c
+@@ -1414,6 +1414,7 @@ bool parse_option(Config *config, char *key, char *value, int line_number) {
+ 		rule->no_render_border = 0;
+ 		rule->open_as_floating = 0;
+ 		rule->no_hide = 0;
++		rule->reserve_bottom = -1;
+ 		rule->scroller_default_proportion = 0.0f;
+ 		rule->scroller_default_proportion_single = 0.0f;
+ 		rule->scroller_ignore_proportion_single = -1;
+@@ -1454,6 +1455,8 @@ bool parse_option(Config *config, char *key, char *value, int line_number) {
+ 					rule->open_as_floating = CLAMP_INT(atoi(val), 0, 1);
+ 				} else if (strcmp(key, "no_hide") == 0) {
+ 					rule->no_hide = CLAMP_INT(atoi(val), 0, 1);
++				} else if (strcmp(key, "reserve_bottom") == 0) {
++					rule->reserve_bottom = CLAMP_INT(atoi(val), 0, 2000);
+ 				} else if (strcmp(key, "master_count") == 0) {
+ 					rule->nmaster = CLAMP_INT(atoi(val), 1, 99);
+ 				} else if (strcmp(key, "master_factor") == 0) {
+diff --git a/src/config/reapply.c b/src/config/reapply.c
+index 0ee4428..9a53e00 100644
+--- a/src/config/reapply.c
++++ b/src/config/reapply.c
+@@ -429,6 +429,7 @@ void reapply_master(void) {
+ // Reset a pertag slot to defaults.
+ void tag_slot_set_defaults(Monitor *m, uint32_t tag) {
+ 	m->pertag->nmasters[tag] = config.default_nmaster;
++	m->pertag->reserve_bottom[tag] = 0;
+ 	m->pertag->mfacts[tag] = config.default_mfact;
+ 	m->pertag->config_ltidxs[tag] = &layouts[0];
+ 	m->pertag->scroller_default_proportion[tag] =
+@@ -470,6 +471,8 @@ void tag_rule_apply_to_slot(Monitor *m, const ConfigTagRule *tr, uint32_t tag) {
+ 
+ 	if (tr->no_hide >= 0)
+ 		m->pertag->no_hide[tag] = tr->no_hide;
++	if (tr->reserve_bottom >= 0)
++		m->pertag->reserve_bottom[tag] = tr->reserve_bottom;
+ 	if (tr->nmaster >= 1)
+ 		m->pertag->nmasters[tag] = tr->nmaster;
+ 	if (tr->mfact > 0.0f)
+diff --git a/src/layout/arrange.c b/src/layout/arrange.c
+index 9b65f89..288b7e0 100644
+--- a/src/layout/arrange.c
++++ b/src/layout/arrange.c
+@@ -1,6 +1,7 @@
+ #include "mango/layout/arrange.h"
+ #include "mango/animation/tag.h"
+ #include "mango/common/server.h"
++#include "mango/common/util.h"
+ #include "mango/dispatch/bind.h"
+ #include "mango/input/pointer.h"
+ #include "mango/ipc/ipc.h"
+@@ -1294,6 +1295,7 @@ void tag_gather_move_pertag(Monitor *m, uint32_t dst, uint32_t src) {
+ 	m->pertag->nmasters[dst] = m->pertag->nmasters[src];
+ 	m->pertag->mfacts[dst] = m->pertag->mfacts[src];
+ 	m->pertag->no_hide[dst] = m->pertag->no_hide[src];
++	m->pertag->reserve_bottom[dst] = m->pertag->reserve_bottom[src];
+ 	m->pertag->no_render_border[dst] = m->pertag->no_render_border[src];
+ 	m->pertag->open_as_floating[dst] = m->pertag->open_as_floating[src];
+ 	m->pertag->scroller_default_proportion[dst] =
+@@ -1421,6 +1423,16 @@ bool special_handle_empty_view(Monitor *m, bool from_view) {
+ 	}
+ 	return false;
+ }
++
++// Window area = what layer-shell leaves, minus the current tag's reserve.
++static void update_tag_window_area(Monitor *m) {
++	m->w = m->layer_w;
++	if (m->isoverview)
++		return;
++	int32_t reserve = m->pertag->reserve_bottom[get_mon_curtag(m)];
++	m->w.height -= MANGO_MIN(reserve, m->w.height / 2);
++}
++
+ void arrange(Monitor *m, bool want_animation, bool from_view) {
+ 
+ 	if (!m || m->iscleanuping)
+@@ -1436,6 +1448,8 @@ void arrange(Monitor *m, bool want_animation, bool from_view) {
+ 	if (special_handle_empty_view(m, from_view))
+ 		return;
+ 
++	update_tag_window_area(m);
++
+ 	pre_calculate_before_arrange(m, want_animation, from_view, false);
+ 	/* Must run after pre_calculate: global windows get their tags rewritten
+ 	 * there. */
+diff --git a/src/manage/layer.c b/src/manage/layer.c
+index 5150a0c..5191f68 100644
+--- a/src/manage/layer.c
++++ b/src/manage/layer.c
+@@ -148,8 +148,8 @@ void arrange_layers(Monitor *m) {
+ 		}
+ 	}
+ 
+-	if (!wlr_box_equal(&usable_area, &m->w)) {
+-		m->w = usable_area;
++	if (!wlr_box_equal(&usable_area, &m->layer_w)) {
++		m->layer_w = usable_area;
+ 		arrange(m, false, false);
+ 	}
+ 
+diff --git a/src/manage/monitor.c b/src/manage/monitor.c
+index f4ab1f4..6ee7e00 100644
+--- a/src/manage/monitor.c
++++ b/src/manage/monitor.c
+@@ -233,6 +233,7 @@ void monitor_copy_tag_layout(Monitor *target, const Monitor *source,
+ 	dst->nmasters[tag] = src->nmasters[tag];
+ 	dst->mfacts[tag] = src->mfacts[tag];
+ 	dst->no_hide[tag] = src->no_hide[tag];
++	dst->reserve_bottom[tag] = src->reserve_bottom[tag];
+ 	dst->no_render_border[tag] = src->no_render_border[tag];
+ 	dst->open_as_floating[tag] = src->open_as_floating[tag];
+ 	dst->scroller_default_proportion[tag] =
+@@ -1128,7 +1129,7 @@ void handle_output_layout_change(struct wl_listener *listener, void *data) {
+ 		wlr_output_layout_remove(server.output_layout, m->wlr_output);
+ 
+ 		monitor_close(m);
+-		m->m = m->w = (struct wlr_box){0};
++		m->m = m->w = m->layer_w = (struct wlr_box){0};
+ 	}
+ 	/* Insert outputs that need to */
+ 	wl_list_for_each(m, &server.monitors, link) {
+@@ -1163,7 +1164,7 @@ void handle_output_layout_change(struct wl_listener *listener, void *data) {
+ 		oldy = m->m.y;
+ 		/* Get the effective monitor geometry to use for surfaces */
+ 		wlr_output_layout_get_box(server.output_layout, m->wlr_output, &m->m);
+-		m->w = m->m;
++		m->w = m->layer_w = m->m;
+ 		mon_pos_offsetx = m->m.x - oldx;
+ 		mon_pos_offsety = m->m.y - oldy;
+ 
